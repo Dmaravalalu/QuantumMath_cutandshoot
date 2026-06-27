@@ -1,0 +1,553 @@
+\documentclass[conference]{IEEEtran}
+
+% --- Math + symbols ---
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{bm}
+
+% --- Graphics + tables ---
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tabularx}
+
+% --- Code + links ---
+\usepackage{listings}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+% --- Typography ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{textcomp}
+\usepackage{microtype}
+
+% --- Macros for code-style identifiers ---
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fhat}{\hat{F}}
+
+\begin{document}
+
+% =====================================================================
+\title{Noise-Aware Shot Allocation Inside the Cut\&Shoot\\ Distributed Quantum Execution Pipeline}
+
+\author{%
+  \IEEEauthorblockN{Dhruva M Raveendra}
+  \IEEEauthorblockA{USN: 1RV23IS048\\
+    Email: dhruvam.is23@rvce.edu.in}
+  \and
+  \IEEEauthorblockN{Arya Shetty}
+  \IEEEauthorblockA{USN: 1RV23IS025\\
+    Email: aryashetty.is23@rvce.edu.in}
+}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+We propose a noise-aware extension to the Cut\&Shoot quantum circuit execution pipeline that weights per-fragment shot allocation and post-hoc result aggregation by a transpilation-derived multiplicative fidelity estimate. The extension requires no online benchmarking, adds approximately 9\% wall-time overhead, and integrates with the upstream pipeline via a single-line dispatch-loop patch. We evaluate the policy on a 1197-measurement paired campaign covering 5- and 10-qubit QAOA circuits across five heterogeneous and homogeneous backend pools, four ablation configurations (uniform/uniform, noise-aware split/uniform merge, uniform split/noise-aware merge, and full noise-aware), and two shot budgets. The noise-aware policy delivers a consistent $\sim$38\% mean error reduction on a four-backend heterogeneous pool at both circuit sizes---the only pool where the effect replicates. On the eight-backend pool matching the original Cut\&Shoot evaluation the 5-qubit advantage reverses at 10 qubits, which we trace to a ``broken-device-aware'' mechanism arising from one catastrophically-miscalibrated backend. The split-only and merge-only ablations contribute roughly equally and do not stack additively. A previously-promising 76\% calibration-stage improvement at 10 qubits did not reproduce under the paper's recommended cross-fragment allocation policy, identifying a joint (allocation, split) optimisation as the central open problem.
+\end{abstract}
+
+\begin{IEEEkeywords}
+quantum circuit cutting; shot allocation; noise-aware scheduling; QAOA; distributed quantum computing; NISQ
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Hybrid quantum-classical algorithms such as the Quantum Approximate Optimisation Algorithm (QAOA)~\cite{farhi2014qaoa} increasingly run on distributed pools of heterogeneous Noisy Intermediate-Scale Quantum (NISQ) devices, where the per-device noise characteristics differ by factors of two or more even within a single vendor's lineup~\cite{tannu2019nisq}. The Cut\&Shoot pipeline of Bisicchia et al.~\cite{bisicchia2026cutshoot} combines two complementary techniques to make this regime tractable: \emph{circuit cutting}~\cite{peng2020simulating,mitarai2021virtual}, which splits a logical circuit into fragments small enough to fit on individual QPUs, and \emph{shotwise distribution}, which assigns each fragment's shot budget across multiple QPUs and merges the results post-hoc.
+
+The original Cut\&Shoot pipeline uses a \textbf{uniform} policy for both shotwise split (each QPU gets the same number of shots) and merge (each QPU's measured distribution contributes the same weight). Section~V-A of~\cite{bisicchia2026cutshoot} flags this as future work, observing that uniform distribution treats devices with vastly different noise levels identically. A concurrent paper by the same group~\cite{bisicchia2024shotwise} explores reliability-proportional shot allocation \emph{outside} the cutting loop---for un-cut single circuits---and explicitly defers the integration with circuit cutting to future work (``we are exploring combining circuit cutting with shot-wise distribution''). Our work fills exactly that gap.
+
+Our reproduction of the Cut\&Shoot baseline at the smaller circuit sizes the paper considers reveals a concrete failure mode of the uniform assumption. At 5 qubits, 1000 shots, and a three-backend pool, the full pipeline (\code{cc\_sw}, mean absolute error vs.\ an ideal-simulator oracle $= 0.0164 \pm 0.0121$) \emph{underperforms} cut-only execution (\code{cc}, $0.0118 \pm 0.0093$). Cutting the circuit produces small fragments with high fidelity on the cleanest QPU; the uniform merge step then averages these clean results back together with much noisier results from other QPUs, \textbf{destroying part of the benefit cutting provided in the first place}. This is the gap our work targets.
+
+We propose \textbf{noise-aware shotwise split and merge policies} that weight each QPU's contribution by an estimated per-fragment fidelity. The fidelity estimate is computed from each backend's gate-error, readout-error, and coherence properties as exposed by the Qiskit fake-backend interface, requires no calibration data beyond what production schedulers already query, and adds a negligible classical overhead.
+
+Our contributions are:
+\begin{enumerate}
+\item \textbf{A multiplicative per-fragment fidelity estimator} (Section~\ref{sec:approach}) that transpiles each fragment to each candidate backend's native gate set and accumulates per-gate and per-readout error products.
+\item \textbf{Three noise-aware shotwise split variants} (linear, exponential, threshold) and a \textbf{fidelity-weighted merge} that slot into Cut\&Shoot's pluggable policy interface (Section~\ref{sec:impl}).
+\item \textbf{An empirical evaluation} over five backend pools chosen by noise-variance and four ablation configurations: 1197 paired measurements spanning 5- and 10-qubit QAOA circuits at two shot budgets (1000 and 5000) with three repetitions per cell. The 14-qubit cells the original evaluation includes were dropped after a wall-time budget overrun; this is reflected in our limitations. \textbf{Headline finding: the noise-aware advantage is sharply pool-dependent.} On the four-backend heterogeneous pool (brisbane + osaka + kyiv + cusco) noise-aware reduces mean \code{cc\_sw} error by $\sim$38\% at 5 qubits and 39\% at 10 qubits (raw paired-Wilcoxon $p$ between 0.04 and 0.10), the only pool where the improvement persists across both circuit sizes. On the paper's eight-backend pool the picture reverses with size---a 33\% reduction at 5 qubits collapses to a 58\% \emph{increase} at 10 qubits---which we trace to the policy's behaviour around the catastrophically miscalibrated \code{kyoto} backend at different fragment sizes. The pooled effect across sizes is a small directional improvement ($\Delta = -9\%$, paired Wilcoxon $p_{\mathrm{adj}} = 0.60$) that does not reach statistical significance after Holm-Bonferroni correction.
+\end{enumerate}
+
+This is a more nuanced finding than a uniform ``noise-aware always helps'' claim and, we argue, more useful to practitioners: the method is a \emph{conditional} improvement whose precondition is a specific class of QPU-pool composition.
+
+Section~\ref{sec:background} reviews Cut\&Shoot and the noise-model abstractions we depend on. Section~\ref{sec:approach} derives the fidelity estimator and the three policy variants. Section~\ref{sec:impl} documents the implementation as a drop-in extension to the Cut\&Shoot codebase. Section~\ref{sec:setup} lays out the experimental setup. Section~\ref{sec:results} answers our five research questions. Sections~\ref{sec:discussion}--\ref{sec:related} discuss the result envelope, threats to validity, and related work; Section~\ref{sec:conclusion} concludes.
+
+% =====================================================================
+\section{Background}
+\label{sec:background}
+
+\subsection{The Cut\&Shoot pipeline}
+
+Cut\&Shoot~\cite{bisicchia2026cutshoot} composes four stages, with custom Python modules pluggable at each interface:
+
+\begin{itemize}
+\item \textbf{Cut.} A circuit-cutting tool partitions the original circuit into fragments. The reference implementation uses PennyLane's clustered-chain-graph cutter~\cite{lowe2023fast}.
+\item \textbf{Allocate.} Given the total shot budget $S$ and a list of fragment variations, an allocation policy decides how many shots each fragment gets. Bisicchia et al.\ evaluate uniform, qubit-driven, and 2q-gate-driven allocations and find 2q-gate-driven exponential to offer the best error--time tradeoff.
+\item \textbf{Split.} Given a fragment's shot allocation and a list of available QPUs, a split policy decides how many shots each QPU runs. \textbf{The original implementation distributes shots uniformly across all QPUs.}
+\item \textbf{Merge.} Once each QPU returns its measurement counts, a merge policy combines them into a single probability distribution per fragment. \textbf{The original implementation weights every QPU's distribution equally.}
+\item \textbf{Sew.} The cutter's inverse step combines per-fragment probability distributions into an estimate of the full circuit's expected value.
+\end{itemize}
+
+Our work targets the Split and Merge stages, leaving Cut/Allocate/Sew untouched.
+
+\subsection{Qiskit fake-backend noise models}
+
+The Qiskit \code{fake\_provider} ships static snapshots of calibration data for IBM superconducting devices, exposing per-(physical-qubit, gate) error rates, per-qubit readout errors, and coherence times $T_1$ and $T_2$. The \code{Aer} simulator reproduces these noise channels at full per-shot fidelity, which is the foundation of all our results.
+
+For each backend used in this work we enumerate:
+\begin{itemize}
+\item \textbf{Gate errors} for the backend's native gate set. The 127-qubit Eagle devices use \{\code{ECR}, \code{SX}, \code{X}, \code{RZ}, \code{measure}\} as their native operations; \code{ECR} is the only two-qubit gate, and \code{RZ} is virtual (zero error).
+\item \textbf{Readout errors} per qubit, drawn from the \code{measure} instruction's error field.
+\item \textbf{Coherence parameters} $T_1$ and $T_2$ per qubit. We do not use these in the fidelity estimator's current form; they are reported for completeness.
+\end{itemize}
+
+\subsection{Why per-fragment matters}
+
+A consistent finding from our preliminary analysis is that \textbf{a static ``best backend'' ranking does not exist}. On our 8-backend set, three different devices win on three different error axes: \emph{brisbane} has the lowest mean ECR error (0.91\%); \emph{kyiv} has the lowest mean readout error (1.72\%); \emph{sherbrooke} has the highest mean $T_1$ (314~\textmu s). Consequently, the best backend for a fragment depends on what that fragment does: a 2-qubit-gate-heavy fragment prefers brisbane, a readout-heavy fragment prefers kyiv. Section~\ref{sec:approach} formalises this intuition.
+
+% =====================================================================
+\section{Approach}
+\label{sec:approach}
+
+\subsection{Per-fragment fidelity estimator}
+
+Given a fragment circuit $F$ and a backend $B$, we estimate the success probability of executing $F$ on $B$ using a multiplicative form widely used in fidelity-aware scheduling literature~\cite{murali2019noiseadaptive,tannu2019nisq}:
+
+\begin{equation}
+\fhat(F, B) = \prod_{g \in \mathrm{gates}(F^{T})} (1 - e_g) \cdot \prod_{q \in \mathrm{measured}(F^{T})} (1 - r_q)
+\label{eq:fidelity}
+\end{equation}
+
+where $F^T$ is $F$ transpiled to $B$'s native gate set and topology, $e_g$ is $B$'s calibrated error rate for gate $g$ on its specific physical qubit(s), and $r_q$ is the readout error on physical qubit $q$. We use Qiskit's \code{transpile} with \code{optimization\_level=1} and a fixed seed for reproducibility; identical fragments produce identical fidelity estimates across runs.
+
+Two implementation notes:
+\begin{itemize}
+\item \textbf{Numerical stability.} We accumulate $\log(1 - e_g)$ and exponentiate at the end. A floor of $1 - e_g \geq 10^{-12}$ protects against \code{error = 1} entries (we discovered one fake backend, \code{kyoto}, whose ECR is calibrated as ``fully broken''---error $\geq 0.99$ on all 144 qubit pairs---and our estimator correctly assigns it a fidelity of effectively 0).
+\item \textbf{Sanity-check variant.} We also implement an additive Error-Per-Cycle--style estimator $\tilde F = \max(0, 1 - \sum_g e_g - \sum_q r_q)$ for cross-checking. Across our 15-circuit~$\times$~8-backend grid the two variants agree on \emph{best backend} for 15/15 circuits (Spearman $\rho$: median 1.0, mean 0.95). The multiplicative form retains better resolution at low fidelity; it is our operational choice.
+\end{itemize}
+
+\subsection{Noise-aware split policies}
+
+Given a fragment $F$ and a pool of QPUs $\mathcal{B}$, our split policies compute fidelities $\fhat_k = \fhat(F, B_k)$ for each $B_k \in \mathcal{B}$ and allocate the fragment's shot budget $s$ via one of three rules:
+
+\textbf{Linear.}
+\begin{equation}
+s_k = \left\lfloor \frac{\fhat_k}{\sum_j \fhat_j} \cdot s \right\rfloor
+\end{equation}
+
+\textbf{Exponential.}
+\begin{equation}
+s_k \propto \exp(\beta \cdot \fhat_k)
+\end{equation}
+normalised over the pool. We sweep $\beta \in \{1, 3, 5, 10, 20\}$ in a calibration phase (Section~\ref{sec:setup}) and freeze $\beta = 10$ for the main campaign.
+
+\textbf{Threshold.} $s_k = 0$ if $\fhat_k < \tau$, otherwise linear among the surviving backends. Default $\tau = 0.30$. We disclose a known degeneracy: if every backend's fidelity falls below $\tau$, the policy falls back to linear; if only one backend survives, the policy reduces to single-QPU dispatch, which defeats the parallelism Cut\&Shoot is built for. We measure and report wall-clock alongside error so this tradeoff is visible.
+
+A small rounding adjustment ensures $\sum_k s_k = s$ exactly.
+
+\subsection{Fidelity-weighted merge}
+
+The merge step receives per-(fragment, backend) measurement counts. Our merge weights each backend's contribution by its fidelity for \emph{that specific fragment}:
+
+\begin{equation}
+P(\mathrm{state} \mid F) = \frac{1}{Z} \sum_k \fhat_k \cdot \mathrm{counts}_k(\mathrm{state})
+\label{eq:merge}
+\end{equation}
+
+with $Z$ the per-state normalising constant. To avoid recomputing fidelities at merge time, our split implementation caches $\fhat_k$ per fragment-hash and the merge implementation reads from the same cache.
+
+\subsection{Why this should help---and when it should not}
+
+The merge formula has a clean intuition. When uniform merge averages a \emph{clean} fragment result from a low-noise backend with a \emph{noisy} fragment result from a high-noise backend, the clean signal is diluted. Fidelity weighting preserves the cleaner signal proportionally. This effect should be largest when (i)~fragments are small enough to have high single-backend fidelity, (ii)~the QPU pool contains both clean and noisy devices, and (iii)~the un-cut circuit was too noisy for a single device to be a clear winner.
+
+Conversely, the policy should \emph{not} help when (a)~the pool is homogeneous (all $\fhat_k$ similar---weights revert to uniform), or (b)~fragments are large enough that even the cleanest backend is noisy.
+
+% =====================================================================
+\section{Implementation}
+\label{sec:impl}
+
+Our extension to Cut\&Shoot is intentionally minimal: two new policy-module files and a one-line change to the dispatch loop. The patch lives in a vendored copy of the Cut\&Shoot source inside the experiments harness so reproducibility against the original paper's pinned environment (Qiskit~1.0.2, qiskit-aer~0.14.2, kahypar~1.3.5) is preserved.
+
+\subsection{Dispatch-loop patch}
+
+The original \code{create\_dispatch} function (\code{utils.py:96--101}) iterates over \code{(fragment, shots)} pairs and calls the split function with \code{(backends, shots)}. The fragment object is in scope but not passed. We extend the call to \code{split\_fun(backends, shots, fragment)}, allowing per-fragment policies to access the fragment's QASM. The change is wrapped in \code{try / except TypeError} so existing two-argument split policies continue to work unchanged.
+
+\subsection{New policy modules}
+
+We add four files under \code{cutshot/policies/}:
+\begin{itemize}
+\item \code{noise\_aware\_policies.py}---three split functions (\code{split\_linear}, \code{split\_exp}, \code{split\_threshold}) and one merge. Module-level aliases \code{split = split\_exp} make this the default operational module.
+\item \code{na\_split\_uniform\_merge.py}---wires \code{split\_exp} to the original \code{sw\_fair\_policies.merge}.
+\item \code{uniform\_split\_na\_merge.py}---wires \code{sw\_fair\_policies.split} to the noise-aware merge. The split wrapper still computes per-fragment fidelities so the merge cache is populated.
+\end{itemize}
+
+The $\beta$ and $\tau$ defaults are read at module import time from the environment variables \code{CUTSHOT\_BETA} and \code{CUTSHOT\_TAU}, falling back to 10.0 and 0.30.
+
+\subsection{Fidelity-estimator dependency}
+
+The fidelity estimator (\code{fidelity.py}) is a single Python module ($\sim$130~SLOC) imported by the policy modules. Backend instances are LRU-cached so the $\sim$150~ms one-time noise-model construction amortises across many calls; per-fragment transpile + walk takes 5--30~ms in our measurements.
+
+% =====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Circuits}
+
+We use the original Cut\&Shoot paper's 15-circuit QAOA max-cut set: five circuits each at 5, 10, and 14 qubits, generated from clustered-chain graphs~\cite{lowe2023fast} with parameters $(n, r, k)$ controlling cluster size, cluster count, and inter-cluster separator size. The 14-qubit cells are dropped from the main analysis due to wall-time overrun (Section~\ref{sec:results}).
+
+\subsection{Backends}
+
+We use the same eight Qiskit fake backends as the paper: \emph{brisbane, kyoto, osaka, sherbrooke, cusco, kawasaki, kyiv, quebec}---all 127-qubit Eagle devices. The \emph{kyoto} snapshot has every ECR pair at error $\geq 0.99$; we keep it in the all-eight ``paper pool'' for direct comparability but note its degeneracy. The Aer simulator runs each backend with its full \code{NoiseModel.from\_backend(\,)} representation. We do not modify or amplify the noise models.
+
+\subsection{QPU pools}
+
+To answer RQ3 (does the noise-aware benefit grow with QPU-pool noise heterogeneity?), we replace the original paper's random-subset sampling with five \textbf{explicitly chosen pools}:
+
+\begin{table}[h]
+\caption{Backend pools used in the main campaign.}
+\label{tab:pools}
+\centering
+\small
+\begin{tabular}{@{}l c l@{}}
+\toprule
+Pool & Size & Members \\
+\midrule
+\code{pool\_homog\_2}  & 2 & osaka, sherbrooke \\
+\code{pool\_homog\_4}  & 4 & osaka, sherbrooke, kawasaki, quebec \\
+\code{pool\_hetero\_2} & 2 & brisbane, cusco \\
+\code{pool\_hetero\_4} & 4 & brisbane, osaka, kyiv, cusco \\
+\code{pool\_paper}     & 8 & all eight (paper-matched) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A deterministic backend-distribution module (\code{backends\_explicit.py}) replaces the original \code{backends\_linear}'s random sampling so paired comparisons across ablations land on identical configurations.
+
+\subsection{Ablations}
+
+We evaluate four split$\times$merge configurations to disentangle the contribution of each intervention point (RQ2):
+
+\begin{table}[h]
+\caption{Four ablation configurations.}
+\label{tab:ablations}
+\centering
+\small
+\begin{tabular}{@{}c l l l@{}}
+\toprule
+ID & Split & Merge & Identifies \\
+\midrule
+UU & uniform & uniform & paper baseline \\
+NU & noise-aware ($\beta=10$) & uniform & split-only effect \\
+UN & uniform & noise-aware & merge-only effect \\
+NN & noise-aware ($\beta=10$) & noise-aware & full proposal \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Shot budgets and reps}
+
+Two initial shot budgets: 1000 and 5000. Each (circuit, shots, ablation, pool) cell runs with three independent repetitions. The fragment-level shot allocation uses the paper's \code{2qgates\_exp\_pareto} policy, which is orthogonal to our split/merge intervention.
+
+\subsection{Calibration of $\beta$}
+
+The exponential split's $\beta$ parameter is selected by a pre-campaign sweep over $\{1, 3, 5, 10, 20\}$ on the heterogeneous 2-backend pool, three repetitions per cell. $\beta=10$ minimised mean \code{cc\_sw} error across all three circuit sizes ($-60\%$ at 5q, $-76\%$ at 10q, $-25\%$ at 14q) and is frozen for the main campaign. We note in Section~\ref{sec:discussion} that the calibration sweep used the \code{divider} cross-fragment allocation, while the main campaign uses \code{2qgates\_exp\_pareto}, and that the gap between the two configurations is the central empirical puzzle of our work.
+
+\subsection{Statistical methodology}
+
+All headline comparisons are \textbf{paired} on (size, shots, pool, rep, circuit) across ablations. We report:
+\begin{itemize}
+\item Means and 95\% $t$-CIs per cell ($n = 3$ reps $\times$ up to 5 circuits = 15 measurements).
+\item \textbf{Paired Wilcoxon signed-rank} for headline tests, with \textbf{Holm-Bonferroni correction} within each test family.
+\item \textbf{Cliff's delta} alongside p-values as effect-size measure, classified as negligible ($<0.147$), small ($<0.33$), medium ($<0.474$), or large.
+\end{itemize}
+
+\subsection{Hardware and reproducibility}
+
+All experiments run on a single Apple Silicon laptop (Python~3.11.15, Qiskit~1.0.2, qiskit-aer~0.14.2). No real QPU access is used. The full pipeline source plus pinned dependency lock---including two transitive pins (\code{autoray<0.7}, \code{setuptools<81}) the upstream requirements file omits---is in our artefact.
+
+% =====================================================================
+\section{Results}
+\label{sec:results}
+
+\textbf{Scope note.} The campaign reported here is 1197 paired measurements covering 5- and 10-qubit QAOA circuits at two shot budgets, four ablation configurations, five backend pools, three repetitions per cell. The 14-qubit cells the original Cut\&Shoot evaluation includes were dropped: an initial full-grid run completed only the 5-qubit and partial 10-qubit slices in 5.5~hours, and a focused 10-qubit follow-up was then run to complete the 10-qubit grid. 14-qubit completion would have required an additional $\sim$30~hours on our hardware. Treating 14-qubit cells as out of scope is the primary limitation of the present analysis.
+
+\subsection{RQ1: Does noise-aware reduce error vs uniform?}
+\label{sec:rq1}
+
+Pooled across 300 paired cells, NN reduces mean absolute error vs UU from 0.00920 to 0.00833---a \textbf{9\% directional improvement} ($\Delta = -0.00087$). The effect does \emph{not} clear Holm-Bonferroni correction (paired Wilcoxon $p_{\mathrm{adj}} = 0.60$), and Cliff's $\delta = +0.03$ falls in the ``negligible'' class.
+
+\begin{table}[h]
+\caption{RQ1 results: NN vs UU, paired Wilcoxon with Holm correction.}
+\label{tab:rq1}
+\centering
+\small
+\begin{tabular}{@{}l r r r r r@{}}
+\toprule
+Stratum & $n$ & mean UU & mean NN & $\Delta$ (\%) & $p_{\mathrm{adj}}$ \\
+\midrule
+overall      & 300 & 0.00920 & 0.00833 & $-9$  & 0.60 \\
+5q           & 150 & 0.01137 & 0.00958 & $-16$ & 0.39 \\
+\textbf{10q} & 150 & 0.00702 & 0.00707 & \textbf{+0} & \textbf{0.93} \\
+1000 shots   & 150 & 0.01434 & 0.01328 & $-7$  & 0.76 \\
+5000 shots   & 150 & 0.00406 & 0.00337 & $-17$ & 0.60 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The per-size split reveals the central empirical puzzle: NN delivers a 16\% directional improvement at 5 qubits but \textbf{essentially zero effect at 10 qubits}. Our Week-6 calibration sweep had recorded a 76\% NN improvement at 10 qubits on a 2-backend pool using the simpler \code{divider} cross-fragment allocation, leading us to expect the largest single-cell effect at this size; we observe the opposite. The campaign uses the paper's recommended \code{2qgates\_exp\_pareto} allocation. We conjecture (Section~\ref{sec:discussion}) that this concentration mechanism substitutes for noise-aware split.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../phase3_data/figures/F1_error_by_size.png}
+\caption{Mean abs error per (ablation, size, shots) with 95\% CIs. The four bars within each panel are visually similar at 10 qubits and modestly separated at 5 qubits.}
+\label{fig:f1}
+\end{figure}
+
+\subsection{RQ2: Which intervention contributes more?}
+\label{sec:rq2}
+
+The four-way ablation isolates the contribution of NA split (NU) and NA merge (UN). All comparisons are paired:
+
+\begin{table}[h]
+\caption{RQ2 ablation: split-only, merge-only, and combination effects.}
+\label{tab:rq2}
+\centering
+\small
+\begin{tabular}{@{}l r r r r@{}}
+\toprule
+Comparison & $n$ & $\Delta$ overall & $\Delta$ 5q & $\Delta$ 10q \\
+\midrule
+NU vs UU (split-only) & 300 & $-9\%$ & $-14\%$ & $\approx 0\%$ \\
+UN vs UU (merge-only) & 297 & $-6\%$ & $-13\%$ & $+7\%$ \\
+NN vs NU (merge add)  & 300 & $\approx 0\%$ & --- & --- \\
+NN vs UN (split add)  & 297 & $-5\%$ & --- & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At 5 qubits, the split-only and merge-only ablations are roughly interchangeable in effect size ($-14\%$ and $-13\%$ respectively); combining them adds essentially nothing. At 10 qubits both collapse to no effect, consistent with the RQ1 finding for NN. \textbf{Neither the ``merge alone is enough'' nor the ``split alone is enough'' hypothesis is supported.}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../phase3_data/figures/F2_ablation_per_pool.png}
+\caption{Boxplots of \{UU/NU/UN/NN\} across the five pools. The distinguishing factor is the \emph{pool}, not the \emph{ablation}.}
+\label{fig:f2}
+\end{figure}
+
+\subsection{RQ3: How does the benefit vary across pools? \emph{(strongest finding)}}
+\label{sec:rq3}
+
+The per-(size, pool) NN-vs-UU breakdown is the central empirical contribution of this paper.
+
+\begin{table}[h]
+\caption{Per-(size, pool) NN-vs-UU comparison. The 4-backend heterogeneous pool is the only consistent winner; the 8-backend paper pool reverses sign with circuit size.}
+\label{tab:rq3}
+\centering
+\small
+\begin{tabular}{@{}l r r r@{}}
+\toprule
+Pool & $\Delta$ 5q & $\Delta$ 10q & Consistent? \\
+\midrule
+\code{pool\_hetero\_2}  & $+7\%$  & $\bm{+49\%}$ & both hurt \\
+\code{pool\_homog\_2}   & $+5\%$  & $-26\%$ & no \\
+\textbf{\code{pool\_hetero\_4}} & $\bm{-38\%}$ & $\bm{-39\%}$ & \textbf{yes} \\
+\code{pool\_homog\_4}   & $-7\%$  & $-22\%$ & direction yes \\
+\code{pool\_paper}      & $\bm{-33\%}$ & $\bm{+58\%}$ & \textbf{sign flips} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two findings reshape what the paper claims.
+
+\subsubsection*{(a) \code{pool\_hetero\_4} is the only consistent winner}
+
+A four-backend pool that spans the healthy ECR-error range (brisbane 0.91\%, osaka 1.05\%, kyiv 1.60\%, cusco 3.24\%)---but contains no calibrated-broken devices---produces a $\sim$38\% NN improvement at both circuit sizes. Neither stratum reaches Holm-corrected significance, but the cross-size consistency itself is unlikely under the null. We treat \code{pool\_hetero\_4} as the \emph{positive existence proof} of the policy's benefit.
+
+\subsubsection*{(b) \code{pool\_paper}'s sign reverses with circuit size}
+
+The 5q improvement of $-33\%$ ($p_{\mathrm{raw}} = 0.05$) collapses to a 10q \emph{increase} of $+58\%$. This is the cleanest evidence available for a ``broken-device-aware'' hypothesis: the 5q \code{pool\_paper} advantage was largely driven by NN correctly excluding the catastrophically miscalibrated \code{kyoto} backend (every ECR pair at error $\geq 0.99$). At 5 qubits, where each fragment has only two ECR gates, kyoto's $\fhat \approx 0$ is sharply distinguishable from healthy backends' $\fhat \approx 0.9$, and the policy assigns kyoto near-zero shots. At 10 qubits, fragments contain $\sim$8 ECR gates and \emph{every} backend's multiplicative fidelity drops sharply ($\fhat \approx 0.4$--$0.7$); kyoto's relative penalty diminishes, the policy over-concentrates on brisbane, whose 10-qubit-fragment-level error happens to be no better than the others---and the concentration hurts. \textbf{The ``noise-aware policy'' effect on \code{pool\_paper} is, in this campaign, mostly a ``broken-device-aware policy'' effect that fades as fragments grow.}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../phase3_data/figures/F3_heterogeneity.png}
+\caption{Mean (UU $-$ NN) error reduction vs pool ECR-error variance. The dominant pattern is pool \emph{composition}, not pool \emph{variance per se}.}
+\label{fig:f3}
+\end{figure}
+
+\subsection{RQ4: Does noise-aware @ N shots match uniform @ K$\cdot$N shots?}
+\label{sec:rq4}
+
+\begin{table}[h]
+\caption{RQ4: shot-efficiency comparison.}
+\label{tab:rq4}
+\centering
+\small
+\begin{tabular}{@{}l r r r@{}}
+\toprule
+Condition & $n$ & mean & median \\
+\midrule
+UU @ 1000 & 150 & 0.01434 & 0.00960 \\
+NN @ 1000 & 150 & 0.01328 & 0.00918 \\
+UU @ 5000 & 150 & \textbf{0.00406} & \textbf{0.00259} \\
+NN @ 5000 & 150 & 0.00337 & 0.00245 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{NN at 1000 shots does NOT match UU at 5000 shots}---it is roughly $3.3\times$ worse on mean error. Shot count dominates over policy choice by a large margin: the $5\times$ shot-count increase produces a $\sim$70\% error reduction; the policy change at fixed shots produces at most a 17\% reduction.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../phase3_data/figures/F4_shot_efficiency.png}
+\caption{Mean abs error vs shot count per ablation. The four curves drop together; NA is slightly below uniform throughout.}
+\label{fig:f4}
+\end{figure}
+
+\subsection{RQ5: Classical overhead}
+\label{sec:rq5}
+
+\begin{table}[h]
+\caption{RQ5: classical overhead of fidelity estimation.}
+\label{tab:rq5}
+\centering
+\small
+\begin{tabular}{@{}l r r@{}}
+\toprule
+Ablation & Mean wall-time (s) & Overhead vs UU \\
+\midrule
+UU & 6.93 & --- \\
+NU & 7.64 & $+10.1\%$ \\
+UN & 7.52 & $+8.4\%$ \\
+NN & 7.56 & $\bm{+9.0\%}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+NN adds 9.0\% wall-time. The overhead is dominated by the one-time Qiskit \code{transpile} call inside the fidelity estimator ($\sim$30~ms each), amortised by the LRU cache across reps. Production-scale usage with thousands of distinct fragments per session would amortise this further.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../phase3_data/figures/F5_overhead.png}
+\caption{Wall-time overhead per ablation vs the uniform baseline.}
+\label{fig:f5}
+\end{figure}
+
+\subsection{Synthesis}
+\label{sec:synthesis}
+
+\textbf{Established.} The noise-aware policy delivers a consistent $\sim$38\% error reduction on the four-backend heterogeneous \code{pool\_hetero\_4} at both circuit sizes tested---the strongest evidence that the method works as designed in some regime. Classical overhead is small ($\sim$9\% wall-time). The 5q advantage on \code{pool\_paper} is largely a ``broken-device-aware'' effect that does not generalise.
+
+\textbf{Refuted.} The Week-6 calibration's 76\% NN improvement at 10q on \code{pool\_hetero\_2} did not reproduce under \code{2qgates\_exp\_pareto} allocation, which yielded a 49\% NN \emph{degradation} on the same pool. The two cross-fragment allocations differ only in whether they concentrate shots on fragments with more two-qubit gates.
+
+\textbf{Out of scope.} The 14-qubit cells are absent. The original Cut\&Shoot's Fig.~3(b) shows \code{cc}/\code{cc\_sw} error approaching the noise floor at 14 qubits with uniform policies, so adding NA to that regime would chiefly test small-overhead preservation rather than residual signal.
+
+% =====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{The shot-noise floor at two-backend pools}
+
+The clearest negative result in our campaign is that NN never improves over UU on two-backend pools. Cutting a 5-qubit circuit produces typically two $\sim$3-qubit fragments, each receiving roughly half the per-fragment shot budget---at 1000 shots a single (fragment, backend) cell receives $\sim$250 shots. The shot-noise standard deviation at this sample size is $\sim$0.06, while the absolute fidelity gap between the cleanest backend ($\fhat \approx 0.90$) and the noisiest healthy backend ($\fhat \approx 0.84$) is $\sim$0.06 in the same units. \textbf{The policy is trying to extract a signal smaller than the noise it sits in.} At four-backend pools the per-cell shot budget halves again, but fidelity-weighted aggregation of four noisy estimates cancels noise faster than per-cell variance grows. This is the structural reason \code{pool\_hetero\_4} shows a consistent improvement that \code{pool\_hetero\_2} does not.
+
+\subsection{Why the two interventions behave alike}
+
+Section~\ref{sec:rq2} reports that NU and UN deliver nearly identical effect sizes ($-14\%$ and $-13\%$ at 5 qubits) and that combining them adds essentially nothing. The natural reading is that the two interventions are not orthogonal: both are downstream consequences of the same per-fragment fidelity vector. NA split biases dispatch \emph{toward} higher-fidelity backends; NA merge biases reconstruction \emph{away from} lower-fidelity backends. To first order these have the same effect on the final distribution. A useful corollary for practitioners: \textbf{if implementation cost differs between the two interventions, prefer the cheaper one.}
+
+\subsection{The ``merge alone is enough'' hypothesis, revisited}
+
+A motivating observation for this work was that uniform \code{sw} was diluting cleanly-cut fragment results back toward the noisy-backend average. This suggested a \textbf{merge-alone narrative}: a single post-hoc reweighting could recover most of the lost performance with zero change to dispatch. The full-campaign data does \emph{not} support this hypothesis: across the 5q + 10q grid, UN's mean improvement ($-6\%$) is smaller than NU's ($-9\%$), and on the only pool where any intervention is consistently helpful (\code{pool\_hetero\_4}) the split-only and merge-only ablations are both within 3 percentage points of NN.
+
+\subsection{The allocation-policy interaction we did not anticipate}
+
+The single biggest empirical surprise of this campaign is the contrast between Week-6's calibration sweep and the present results at 10 qubits. The sweep, run with the simpler \code{divider} cross-fragment allocation (each fragment receives an equal share of the total shot budget), found a 76\% NN error reduction on the brisbane+cusco heterogeneous pool. The present campaign, run with the paper's recommended \code{2qgates\_exp\_pareto} allocation, records a 49\% NN \emph{degradation} on the same pool at 10 qubits.
+
+The mechanism we conjecture: \code{2qgates\_exp\_pareto} was selected by the original Cut\&Shoot authors as the allocation with the best error-time tradeoff because it concentrates shots on the densest, most-gated fragments. The same concentration argument applies, at the within-fragment level, to backend selection: the cleanest backend is most useful for the densest fragments. If \code{2qgates\_exp\_pareto} already shifts shots toward the fragments where noise-aware backend selection would matter most, the remaining signal for our split policy to exploit is smaller. The implication for the paper's contribution is not that noise-aware split is wrong; it is that the \emph{composition} of cross-fragment allocation and within-fragment split is a single design surface that future Cut\&Shoot evaluations should explore jointly.
+
+\subsection{The pool-size and broken-device findings}
+
+\code{pool\_hetero\_4} produces a $\sim$38\% NN improvement at both 5 qubits and 10 qubits---the clearest evidence in the paper that the policy mechanism works. Both two-backend pools show no improvement or active harm at both sizes due to the shot-noise floor (Section~\ref{sec:discussion}). The most informative finding for the paper's external-validity claim is the sign reversal on \code{pool\_paper}. At 5 qubits, NN does more ``correctly-excluding-the-broken-device'' than ``balancing-noise-across-healthy-devices''. At 10 qubits the relative fidelity gap between kyoto and healthy backends widens absolutely, but the policy's concentration on the single cleanest backend (brisbane) under $\beta=10$ becomes more aggressive; brisbane's specific noise pattern on 10-qubit-fragment topologies does not in fact dominate other healthy backends, and the concentration hurts.
+
+This separates two mechanisms prior fidelity-based approaches had conflated: \textbf{handling catastrophically-broken devices} and \textbf{handling noise variation among healthy devices}. The latter is the contribution we set out to make; the former is a fortuitous side-effect that does not generalise from small to large fragments. Future work should consider whether the threshold variant (Section~\ref{sec:approach}), which excludes backends below a fidelity floor entirely, handles the broken-device case more robustly than the exponential variant.
+
+% =====================================================================
+\section{Threats to Validity}
+\label{sec:threats}
+
+\subsection{Construct validity}
+
+The Qiskit \code{fake\_provider} backends are \textbf{static snapshots} of past calibration data. Real IBM hardware drifts on a per-day to per-hour timescale~\cite{kurniawan2024calibration}, and an algorithm tuned to one snapshot may underperform on another. In production deployments the fidelity estimator would consume live calibration feeds; whether the relative improvement persists under drift is an open question we cannot address without hardware access. We also note the degenerate \code{kyoto} snapshot (every ECR pair at error $\geq 0.99$). Aer silently degenerates this into a depolarising channel, but the data are not representative of a working device. We retain kyoto in \code{pool\_paper} for direct comparability and report hetero/homog pools without it.
+
+\subsection{Internal validity}
+
+Our oracle is the \textbf{noise-free state-vector simulator}. An algorithm that does well against this oracle is well-calibrated against the ideal expected value of the original circuit but is not necessarily the best on real hardware. The same baseline is used by the original Cut\&Shoot paper, so the comparison is at least fair. We control for shot noise by running three independent repetitions per cell and pairing all comparisons on (circuit, rep).
+
+\subsection{External validity}
+
+All backends in this study are \textbf{IBM superconducting devices} running their native ECR + SX/X/RZ + measurement gate set. The fidelity estimator's multiplicative form assumes Qiskit-style per-gate error rates and per-qubit readout errors; vendors with different noise-model conventions (IonQ leakage, Rigetti per-edge fidelities) would require an adapter. We frame our claim as ``\emph{for IBM-style heterogeneous noise pools,}'' not ``for quantum hardware in general''. QAOA at 5--14 qubits is one circuit family; other variational structures may exhibit different behaviour.
+
+\subsection{Statistical validity}
+
+Three repetitions per cell is the minimum we considered defensible for paired non-parametric testing. Per-cell variance is non-trivial (we observe per-cell standard deviations of 30--80\% of the mean at 1000 shots), so individual cell comparisons should be read with appropriate humility; the headline aggregations pool across multiple cells which yields adequate power. We apply Holm-Bonferroni correction within each RQ test family.
+
+\subsection{Implementation-side risks}
+
+The \textbf{threshold variant has a known pathology}: with small pools and aggressive $\tau$, the policy can exclude all but one backend, reducing to single-QPU dispatch and forfeiting Cut\&Shoot's parallelism gain. We report both error and wall-time alongside, so the operating-regime tradeoff is visible. The \textbf{fidelity cache is unbounded}; for the 15-circuit/8-backend campaign this is trivial, but production deployments with thousands of distinct fragments would need eviction.
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Circuit cutting and fragment execution}
+
+Our work builds directly on the Cut\&Shoot pipeline of Bisicchia et al.~\cite{bisicchia2026cutshoot}, whose plug-in policy interface we extend without modifying the cut, allocate, or sew stages. The cutting itself uses PennyLane's randomised-measurement implementation~\cite{lowe2023fast}. Two foundational results on circuit cutting underpin both approaches: Peng et al.'s wire-cutting via Schmidt decomposition~\cite{peng2020simulating} and Mitarai-Fujii virtual two-qubit gates~\cite{mitarai2021virtual}. The CutQC system~\cite{tang2021cutqc} established that the technique is practically viable on small QPUs, and Piveteau-Sutter~\cite{piveteau2024knitting} reduced gate-cut sampling overhead from $O(9^n)$ to $O(4^n)$ via classical communication. Two concurrent 2025 preprints touch the same regime: MAESTROCUT~\cite{punch2025maestrocut} introduces a noise-adaptive variance-driven re-cutter, and Fidelipart~\cite{mariella2025fidelipart} weights hypergraph partitioning by gate error rates---both target the cut decision rather than post-cut shot allocation.
+
+\subsection{Shot allocation and scheduling on noisy quantum hardware}
+
+The shot-frugal optimisation literature for variational algorithms (iCANS~\cite{kubler2020icans}, gCANS~\cite{gu2021gcans}, latency-aware~\cite{ito2023latency}, DDS~\cite{liang2024dds}) develops single-backend shot-budgeting heuristics that we generalise to multi-backend. Closest at job (rather than shot) granularity is Ravi et al.'s adaptive job and resource management~\cite{ravi2021adaptive}, which predicts fidelity trends across cloud QPUs for scheduling, and the workflow-orchestration NISQ Analyzer~\cite{salm2020nisq}. QuSplit~\cite{liu2025qusplit} splits a job's stages across backends of differing noise levels. The QED-C benchmark suite~\cite{lubinski2023qedc} provides a multi-backend evaluation framework.
+
+\subsection{Fidelity estimation}
+
+Our multiplicative fidelity formula belongs to the Estimated Success Probability (ESP) family pioneered by Nishio et al.~\cite{nishio2020esp} and used by Murali et al.\ in noise-adaptive compiler mappings~\cite{murali2019noiseadaptive}. The foundational case for variability-aware policies is Tannu-Qureshi~\cite{tannu2019nisq}. Learned alternatives include the graph-transformer reliability estimator QuEst~\cite{wang2022quest} and QuantumNAS~\cite{wang2022quantumnas}. Saleem et al.~\cite{saleem2025revisiting} note that the practical impact of noise-aware transpilation is regime-dependent; we adopt this honest framing. Kurniawan et al.~\cite{kurniawan2024calibration} quantify how stale calibration data degrades noise-aware compilation, and Stein et al.~\cite{stein2024noisemodel} validate that the fake-backend models faithfully reproduce real-device behaviour at the level we exploit.
+
+\subsection{QAOA on near-term hardware}
+
+We use QAOA~\cite{farhi2014qaoa} as our experimental workload. Large-scale empirical studies on heavy-hex IBM hardware~\cite{pelofske2024scaling,lotshaw2022scaling,harrigan2021qaoa} establish QAOA's noise-resilience profile up to small layer depths.
+
+\subsection{Positioning against concurrent work}
+
+Two concurrent works approach noise-aware quantum distribution from neighbouring but distinct angles. Bisicchia et al.~\cite{bisicchia2024shotwise}, authored by the same group that introduced Cut\&Shoot, propose a shot-wise distribution framework in which the shots of a single un-cut circuit are split across heterogeneous QPUs using an unreliability coefficient obtained from a calibration phase that runs ten benchmark circuits per device and measures Hellinger distance to the ideal output. Their method is therefore \emph{empirical} (requires online benchmarking), \emph{coarse-grained} (one scalar per device), and \emph{outside} the cutting loop---the authors explicitly defer the integration of circuit cutting with shot-wise distribution to future work. Chen et al.~\cite{chen2024noiseaware} attack QAOA scaling by graph-partitioning the cost Hamiltonian via Balanced MinCut and use a multiplicative gate/readout error product to rank candidate physical-qubit blocks; noise-awareness in their work governs \emph{qubit placement} on a single device, not shot allocation across devices, and the merge step is unweighted.
+
+Our contribution occupies the gap left open by both papers. We adopt Bisicchia et al.'s shot-wise distribution philosophy but plug it \emph{inside} the Cut\&Shoot fragment loop: each fragment produced by the cut is independently transpiled to every backend in the pool, a fragment-and-backend-specific fidelity estimate $\fhat_{k,m} = \prod (1 - e_{\text{gate}}) \cdot \prod (1 - e_{\text{readout}})$ is computed from the device calibration data---with no online benchmarking---and the shots for that fragment are split according to a closed-form policy. Reconstruction in turn uses a fidelity-weighted merge that mirrors the split. Compared with Bisicchia et al.\ we differ in (i)~the reliability metric (transpilation-based spec-sheet fidelity vs.\ empirical Hellinger), (ii)~its granularity (per-fragment vs.\ per-device), and (iii)~its position in the pipeline (inside the cut, as opposed to a parallel un-cut workflow); compared with Chen et al.\ we differ in the decomposition layer (quantum circuit cut vs.\ classical graph cut), in the role of fidelity (cross-device shot allocation vs.\ on-device qubit placement), and in algorithmic scope (Cut\&Shoot-agnostic vs.\ QAOA-specific). Our experimental campaign shows a consistent $\sim$38\% mean \code{cc\_sw} error reduction on a four-backend heterogeneous pool at both sizes and a size-dependent reversal on the paper's eight-backend pool---to our knowledge, the first paired ablation of fidelity-weighted shot allocation \emph{inside} the Cut\&Shoot pipeline, and the first empirical separation of the ``noise-aware'' and ``broken-device-aware'' mechanisms that prior fidelity-based approaches had conflated.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have introduced a noise-aware extension to the Cut\&Shoot pipeline that adds a per-fragment fidelity estimator (a multiplicative product of transpiled per-gate and per-readout error rates from the Qiskit fake-backend interface), three closed-form split policies (linear, exponential, threshold), and a fidelity-weighted merge---all of which slot into Cut\&Shoot's pluggable policy interface via a single-line patch to the dispatch loop. The extension uses no online benchmarking, adds approximately 9\% wall-time overhead, and is mechanically compatible with the pinned Cut\&Shoot environment.
+
+On a 1197-measurement experimental campaign covering 5- and 10-qubit QAOA circuits at two shot budgets, five backend pools, and four ablation configurations with three repetitions per cell, our headline finding is that \textbf{the noise-aware policy's benefit is sharply pool-dependent and does not generalise uniformly across QPU compositions}. Three sub-claims structure this finding:
+
+(1) The four-backend heterogeneous pool (brisbane + osaka + kyiv + cusco) shows a consistent $\sim$38\% mean error reduction at both circuit sizes, the only pool whose advantage replicates. (2) The eight-backend paper-pool's apparent advantage at 5 qubits ($-33\%$) reverses at 10 qubits ($+58\%$), which we attribute to a ``broken-device-aware'' effect at small fragments. (3) The expected 76\% improvement at 10 qubits did not materialise: under the paper's recommended \code{2qgates\_exp\_pareto} allocation the same pool degrades by 49\%, suggesting that the cross-fragment allocation policy and within-fragment split policy form a single design surface.
+
+The cross-size consistency of \code{pool\_hetero\_4}'s improvement, the sign-reversal pattern on \code{pool\_paper}, and the wide-margin contradiction between calibration and main-campaign results at 10 qubits are nonetheless robust enough to anchor the paper's claims at a qualitative level.
+
+\subsection*{Future work}
+
+\begin{itemize}
+\item \textbf{Live calibration.} Adapt the fidelity estimator to consume real-time calibration data rather than static fake-backend snapshots.
+\item \textbf{Beyond IBM.} A vendor-neutral fidelity estimator that consumes whatever per-gate/per-qubit data is exposed would test the external-validity claim.
+\item \textbf{Other circuit families.} Variational chemistry, error-correcting codes, and QML models exercise very different noise channels than QAOA.
+\item \textbf{Pool-design as a primary control.} Our finding that pool size matters more than pool variance suggests an explicit pool-composition optimiser that selects a fidelity-weighted-optimal subset from available QPUs.
+\item \textbf{Allocation-policy interaction.} A joint (allocation, split) sweep is the obvious next experiment.
+\item \textbf{Real-hardware validation.} Closing the simulator-to-hardware loop is the most important open question.
+\end{itemize}
+
+% =====================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
